@@ -1,13 +1,15 @@
-# Receives packet. attaches an arrival time, parses the header and hands the packet to the jitter buffer
-# Receives packet. attaches an arrival time, parses the header and hands the packet to the jitter buffer
+# Receives packets, stamps an arrival time, parses the header and hands the packet to the jitter buffer
 #
 # Two things run side by side on the event loop:
 #   - RtpReceiver.on_datagram (called by the DatagramProtocol): stamps time.time() on receipt,
 #     unpacks, pushes into the jitter buffer, updates StreamStats and the CSV logger
 #   - the playout task: waits for the next slot to be due, pops it, decodes (or conceals) and
 #     writes 160 samples to the WAV sink
-# It only plays slots up to the highest sequence number that has arrived, so the silence after
-# the last packet is not counted as loss.
+# While packets keep arriving (one within the last STREAM_GAP seconds) every slot is played on
+# its deadline: a packet that has not arrived by then is concealed, and counted late if it
+# shows up afterwards. Once nothing has arrived for STREAM_GAP seconds, or stop() is called,
+# playout ends at the highest sequence number that arrived, so the silence after the last
+# packet is not counted as loss.
 import asyncio
 import time
 
@@ -20,6 +22,7 @@ from src.rtp.packet import RtpError, unpack
 from src.rtp.socket_utils import make_udp_socket
 
 IDLE_POLL = 0.005               # seconds between checks while there is nothing to play
+STREAM_GAP = 0.5                # seconds without any packet before the stream counts as ended
 
 
 class _RtpProtocol(asyncio.DatagramProtocol):
@@ -97,16 +100,25 @@ class RtpReceiver:
         if self.sink:
             self.sink.write(pcm)
 
+    def _nothing_to_play(self) -> bool:
+        buf = self.jitter
+        if buf.next_due() is None:                  # no packet has arrived yet
+            return True
+        if buf.next_ext <= buf.highest_ext:         # a slot is waiting at or before the newest packet
+            return False
+        # every slot up to the newest packet has been played: keep going on the deadline while
+        # the stream is alive, so a late packet is concealed instead of waited for
+        return self._closing or time.time() - self.last_arrival > STREAM_GAP
+
     async def _playout(self) -> None:
         buf = self.jitter
         while True:
-            due = buf.next_due()
-            if due is None or buf.next_ext > buf.highest_ext:
+            if self._nothing_to_play():
                 if self._closing:
                     return
                 await asyncio.sleep(IDLE_POLL)
                 continue
-            wait = due - time.time()
+            wait = buf.next_due() - time.time()
             if wait > 0:
                 await asyncio.sleep(wait)
                 continue                        # look again: the delay may have changed
