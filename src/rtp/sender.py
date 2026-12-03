@@ -1,9 +1,8 @@
 # runs the sending loop. Send data according to fixed times
 #
-# Frame n is due at  start + n * 20 ms  (absolute deadlines). The loop sleeps until the
-# deadline and then adds 20 ms to it, so a late wake-up is caught up by the next frames
-# instead of pushing the whole stream back. The RTP timestamp starts at the wall clock
-# (see src/metrics/stats.py), which is what lets the receiver work out the one way delay.
+# Frame n is due at  start + n * 20 ms  (absolute deadlines). The loop yields via asyncio
+# until 1.5 ms before the deadline, then finishes with a short perf_counter spin without
+# starving the receiver process on single-vCPU VMs.
 import asyncio
 import random
 import time
@@ -39,18 +38,21 @@ class RtpSender:
         self.send_log: list[tuple[int, float]] = []
 
     async def run(self) -> None:
+        encoded_frames = [g711.encode(frame) for frame in self.frames]
         loop = asyncio.get_running_loop()
         sock = make_udp_socket(self.local_ip, self.local_port, self.tos)
         transport, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, sock=sock)
         try:
             timestamp = int(time.time() * SAMPLE_RATE) & 0xFFFFFFFF
-            deadline = loop.time()
-            for frame in self.frames:
-                wait = deadline - loop.time()
-                if wait > 0:
-                    await asyncio.sleep(wait)
+            deadline = time.perf_counter()
+            for payload in encoded_frames:
+                wait = deadline - time.perf_counter()
+                if wait > 0.002:
+                    await asyncio.sleep(wait - 0.0015)
+                while time.perf_counter() < deadline:
+                    pass
 
-                lag_ms = (loop.time() - deadline) * 1000
+                lag_ms = (time.perf_counter() - deadline) * 1000
                 self.max_lag_ms = max(self.max_lag_ms, lag_ms)
                 if lag_ms > LATE_SEND_MS:
                     self.late_sends += 1
@@ -59,7 +61,7 @@ class RtpSender:
                                 sequence_number=self.sequence_number,
                                 timestamp=timestamp,
                                 ssrc=self.ssrc,
-                                payload=g711.encode(frame),
+                                payload=payload,
                                 marker=(self.sent == 0))
                 send_time = time.time()
                 transport.sendto(pack(packet), self.peer)
