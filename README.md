@@ -1,69 +1,72 @@
 # QoS-Aware Voice over UDP
 
-G.711 µ-law voice over RTP/UDP with a jitter buffer, loss concealment, DSCP EF marking
-and a strict-priority queue on a router namespace. Quality is measured with RFC 3550
-jitter, loss, late loss, one-way delay and a simplified G.107 E-model (R-factor and MOS).
+Real-time G.711 µ-law VoIP system with TCP call signaling, RTP/RTCP media transport, fixed and adaptive jitter buffers, packet loss concealment (PLC), DSCP Expedited Forwarding (`EF` / `0xB8`), and Linux network-namespace evaluation.
 
-## Required packages
+## 1. System Prerequisites
 
-### Python (installed from `requirements.txt`)
+Tested on Ubuntu/Debian Linux with `sudo` access for network namespaces and traffic control (`tc`):
 
-| Package | Used for |
-|---|---|
-| numpy | µ-law codec, audio frame handling |
-| matplotlib | experiment plots |
-| pyyaml | reading `experiments/scenarios.yaml` |
-| pytest | unit tests |
+```bash
+sudo apt-get update
+sudo apt-get install -y python3 python3-venv iproute2 iperf3 tcpdump
+```
 
-Python 3.10 or newer is recommended. The standard library covers the rest
-(`asyncio`, `socket`, `struct`, `wave`, `json`, `csv`).
+## 2. Python Environment Setup
 
-### System tools (installed with apt)
-
-| Tool | Used for |
-|---|---|
-| iproute2 (`ip`, `tc`) | namespaces, veth pairs, netem, prio/tbf queueing |
-| iperf3 | bulk UDP load to congest the router |
-| wireshark / tshark | inspect RTP and DSCP (Decode As → RTP) |
-| traceroute | optional: confirm the router is in the path |
-
-## Setup
+Create a virtual environment, install dependencies, and run the test suite:
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-sudo apt update
-sudo apt install iproute2 iperf3 wireshark traceroute
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+PYTHONPATH=. .venv/bin/pytest -v
 ```
 
-## Build the network
+## 3. Network Namespace Setup
 
-Needs root.
+Create the three isolated network namespaces (`ns-a` <-> `ns-router` <-> `ns-b`):
 
 ```bash
-chmod +x netlab/*.sh
-sudo netlab/topo_up.sh
-sudo ip netns exec ns-a ping -c 3 10.0.2.2    # expect ttl=63 (router is in the path)
-sudo netlab/topo_down.sh                      # tear down when finished
+sudo ./netlab/topo_up.sh
 ```
 
-Topology: `ns-a (10.0.1.2) <-> ns-router (10.0.1.1 / 10.0.2.1) <-> ns-b (10.0.2.2)`
-
-## Running Python inside a namespace
-
-`sudo` does not see your virtualenv, so call the venv interpreter directly:
+Verify connectivity across `ns-router`:
 
 ```bash
-sudo ip netns exec ns-b .venv/bin/python -m apps.call_callee ...
-sudo ip netns exec ns-a .venv/bin/python -m apps.call_caller --peer 10.0.2.2 ...
+sudo ip netns exec ns-a ping -c 3 10.0.2.2
 ```
 
-## Tests
-
-No root needed.
+Tear down the namespaces when finished:
 
 ```bash
-pytest
+sudo ./netlab/topo_down.sh
+```
+
+## 4. Running a Test Call
+
+Start the callee in `ns-b` and place a call from `ns-a`:
+
+```bash
+sudo ip netns exec ns-b .venv/bin/python -m app.run_callee \
+    --buffer fixed:80 --out-prefix results/test_call --once &
+sleep 0.5
+
+sudo ip netns exec ns-a .venv/bin/python -m app.run_caller \
+    --peer 10.0.2.2 --wav samples/speech_8k.wav \
+    --bye-wait 0.15 --out-prefix results/test_call
+```
+
+Score the trace across multiple jitter buffer depths:
+
+```bash
+.venv/bin/python -m app.report --prefix results/test_call --buffer-ms 40 80 120
+```
+
+## 5. Running the Experiment Matrix & Plots
+
+Run the NetEm impairment and DSCP priority congestion sweeps, then generate figures in `docs/figures/`:
+
+```bash
+sudo .venv/bin/python -m experiments.run_matrix
+.venv/bin/python -m experiments.plots
 ```
