@@ -36,6 +36,7 @@ class RtpSender:
         self.sent = 0
         self.late_sends = 0
         self.max_lag_ms = 0.0
+        self.send_log: list[tuple[int, float]] = []
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -60,7 +61,9 @@ class RtpSender:
                                 ssrc=self.ssrc,
                                 payload=g711.encode(frame),
                                 marker=(self.sent == 0))
+                send_time = time.time()
                 transport.sendto(pack(packet), self.peer)
+                self.send_log.append((self.sequence_number, send_time))
 
                 self.sent += 1
                 self.sequence_number = (self.sequence_number + 1) & 0xFFFF
