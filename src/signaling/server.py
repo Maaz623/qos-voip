@@ -1,4 +1,10 @@
-# Callee code. Listens, validates INVITE, opens the UDP receiver, and sends ACCEPT
+# Callee signaling: listens for INVITE, validates it, replies ACCEPT/REJECT, waits for BYE.
+#
+# The media side is attached with configure():
+#   start(info)  awaited BEFORE the ACCEPT is sent, so the UDP receiver is already open when the
+#                caller starts sending. If it raises, the call is rejected.
+#   end(info)    awaited when the call ends (BYE, disconnect or error), if start() succeeded.
+# info = {"call_id", "peer_ip", "peer_rtp_port", "local_rtp_port"}
 import asyncio
 from src.signaling.messages import (
     encode, decode, Reject, Accept, Bye, Invite, ProtocolError
@@ -6,8 +12,19 @@ from src.signaling.messages import (
 from src.config import CODEC_NAME, PACKET_TIME, TCP_PORT, RTP_PORT, TIME_OUT
 
 current_call = None
+local_rtp_port = RTP_PORT
+on_call_start = None
+on_call_end = None
 
-async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter)->None:
+
+def configure(rtp_port: int = RTP_PORT, start=None, end=None) -> None:
+    global local_rtp_port, on_call_start, on_call_end
+    local_rtp_port = rtp_port
+    on_call_start = start
+    on_call_end = end
+
+
+async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     global current_call
     addr = writer.get_extra_info("peername")
     try:
@@ -22,7 +39,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         try:
             message = decode(line)
         except ProtocolError as e:
-            writer.write(encode(Reject(".", f"malformed message: {e}")))
+            writer.write(encode(Reject("unknown", f"malformed message: {e}")))
             await writer.drain()
             return
 
@@ -43,16 +60,29 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             await writer.drain()
             return
 
-        current_call = message.call_id
+        current_call = message.call_id          # claim the slot before any await
+        info = {"call_id": message.call_id, "peer_ip": addr[0],
+                "peer_rtp_port": message.rtp_port, "local_rtp_port": local_rtp_port}
+        started = False
         try:
-            writer.write(encode(Accept(message.call_id, rtp_port=RTP_PORT)))
+            if on_call_start is not None:
+                try:
+                    await on_call_start(info)
+                    started = True
+                except Exception as e:
+                    print(f"Call {message.call_id} rejected, media could not start: {e}")
+                    writer.write(encode(Reject(message.call_id, "callee could not start media")))
+                    await writer.drain()
+                    return
+
+            writer.write(encode(Accept(message.call_id, rtp_port=local_rtp_port)))
             await writer.drain()
-            print(f"Call {message.call_id} accepted!")
+            print(f"Call {message.call_id} accepted; media to {addr[0]}:{message.rtp_port}")
 
             while True:
                 line = await reader.readline()
                 if not line:
-                    return
+                    break
                 try:
                     next_msg = decode(line)
                 except ProtocolError:
@@ -62,7 +92,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
             print(f"Call {message.call_id} ended!")
         finally:
-            current_call = None
+            try:
+                if started and on_call_end is not None:
+                    await on_call_end(info)
+            finally:
+                current_call = None
     except ConnectionError as e:
         print(f"Connection error with {addr}: {e}")
     finally:
@@ -71,14 +105,14 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             await writer.wait_closed()
         except ConnectionError:
             pass
-            
 
-        
-async def run()->None:
+
+async def run() -> None:
     server = await asyncio.start_server(handle_client, "0.0.0.0", TCP_PORT)
-    print("Server listening")
+    print(f"Listening on 0.0.0.0:{TCP_PORT}", flush=True)
     async with server:
         await server.serve_forever()
+
 
 if __name__ == "__main__":
     asyncio.run(run())
